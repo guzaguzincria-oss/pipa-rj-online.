@@ -1,13 +1,34 @@
 import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, scryptSync, timingSafeEqual, createHmac } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_ROOMS = 100;
 const rooms = new Map();
 const clients = new Map();
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_BOOTSTRAP_SECRET = String(process.env.ADMIN_BOOTSTRAP_SECRET || '');
+const TOKEN_SECRET = String(process.env.TOKEN_SECRET || '');
+const ACCOUNT_STORE_PATH = process.env.ACCOUNT_STORE_PATH || './data/accounts.json';
+const accounts = new Map();
+function loadAccounts(){
+  try { const data=JSON.parse(fs.readFileSync(ACCOUNT_STORE_PATH,'utf8')); for(const a of data) if(a&&a.email) accounts.set(a.email,a); }
+  catch(e){ if(e.code!=='ENOENT') console.error('Falha lendo contas:',e.message); }
+}
+function saveAccounts(){
+  fs.mkdirSync(path.dirname(path.resolve(ACCOUNT_STORE_PATH)),{recursive:true});
+  const tmp=ACCOUNT_STORE_PATH+'.tmp'; fs.writeFileSync(tmp,JSON.stringify([...accounts.values()],null,2),{mode:0o600}); fs.renameSync(tmp,ACCOUNT_STORE_PATH);
+}
+function passwordHash(password,salt){ return scryptSync(password,salt,64).toString('hex'); }
+function safeEqual(a,b){ try { const x=Buffer.from(String(a),'hex'), y=Buffer.from(String(b),'hex'); return x.length===y.length&&timingSafeEqual(x,y); } catch { return false; } }
+function makeToken(email){ return createHmac('sha256',TOKEN_SECRET).update(email+':pipa-rj3d').digest('hex'); }
+function publicProfile(a){ return {email:a.email,is_admin:!!a.is_admin,coins:a.coins||0,level:a.level||1,cuts:a.cuts||0,flights:a.flights||0,relo:a.relo||0,xp:a.xp||0}; }
+loadAccounts();
+if(!ADMIN_EMAIL || !ADMIN_BOOTSTRAP_SECRET || !TOKEN_SECRET) console.warn('Configure ADMIN_EMAIL, ADMIN_BOOTSTRAP_SECRET e TOKEN_SECRET antes de liberar o servidor.');
 const server = http.createServer((req,res)=>{
-  if (req.url === '/health') { res.writeHead(200,{'content-type':'application/json'}); res.end(JSON.stringify({ok:true,service:'pipa-rj3d-online'})); return; }
+  if (req.url === '/health') { res.writeHead(200,{'content-type':'application/json'}); res.end(JSON.stringify({ok:true,service:'pipa-rj3d-online',accounts:accounts.size,authConfigured:!!(ADMIN_EMAIL&&ADMIN_BOOTSTRAP_SECRET&&TOKEN_SECRET)})); return; }
   res.writeHead(200,{'content-type':'text/plain; charset=utf-8'}); res.end('Pipa RJ 3D online server');
 });
 const wss = new WebSocketServer({server,path:'/ws'});
@@ -48,13 +69,53 @@ function maybeStartDuel(r){
 }
 function leave(ws, removeClient=true){const p=clients.get(ws); if(!p)return; const r=rooms.get(p.roomId); if(r){r.players.delete(ws); if(r.duel&&(r.duel.a===p.id||r.duel.b===p.id)) r.duel=null; broadcast(r,{type:'player_left',player_id:p.id}); if(r.players.size===0) rooms.delete(r.id);} p.roomId=null; if(removeClient) clients.delete(ws); broadcastRoomList();}
 wss.on('connection',ws=>{
-  clients.set(ws,{id:randomUUID(),name:'Jogador',roomId:null});
-  send(ws,{type:'connected',protocol:1});
+  clients.set(ws,{id:randomUUID(),name:'Jogador',roomId:null,account:null});
+  send(ws,{type:'connected',protocol:2});
   ws.on('message',raw=>{
     let m; try{m=JSON.parse(raw.toString())}catch{return;}
     const p=clients.get(ws); if(!p)return;
-    if(m.type==='list_rooms'){broadcastRoomList();return;}
+    if(m.type==='register' || m.type==='login'){
+      if(!ADMIN_EMAIL || !ADMIN_BOOTSTRAP_SECRET || !TOKEN_SECRET){send(ws,{type:'auth_error',message:'Servidor ainda não configurado: o administrador precisa definir as variáveis de segurança no Render.'});return;}
+      const email=String(m.email||'').trim().toLowerCase(); const password=String(m.password||'');
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length<8 || password.length>128){send(ws,{type:'auth_error',message:'Informe um e-mail válido e senha com pelo menos 8 caracteres.'});return;}
+      let a=accounts.get(email);
+      if(m.type==='register'){
+        if(a){send(ws,{type:'auth_error',message:'Este e-mail já possui cadastro. Entre na sua conta.'});return;}
+        const isAdminEmail=!!ADMIN_EMAIL && email===ADMIN_EMAIL;
+        if(isAdminEmail && (!ADMIN_BOOTSTRAP_SECRET || String(m.admin_setup_secret||'')!==ADMIN_BOOTSTRAP_SECRET)){
+          send(ws,{type:'auth_error',message:'A conta de administrador precisa do código de configuração definido pelo dono do servidor.'});return;
+        }
+        const salt=randomUUID().replace(/-/g,'');
+        a={email,salt,password_hash:passwordHash(password,salt),is_admin:isAdminEmail,coins:0,level:1,cuts:0,flights:0,relo:0,xp:0,created_at:Date.now()};
+        accounts.set(email,a); saveAccounts();
+      } else {
+        if(!a || !safeEqual(passwordHash(password,a.salt),a.password_hash)){send(ws,{type:'auth_error',message:'E-mail ou senha incorretos.'});return;}
+        // O privilégio nunca é aceito do cliente; vem apenas da configuração e do cadastro protegido.
+        a.is_admin=!!a.is_admin && email===ADMIN_EMAIL;
+      }
+      p.account=email; p.name=email.split('@')[0].slice(0,20)||'Jogador';
+      send(ws,{type:'auth_success',token:makeToken(email),profile:publicProfile(a)}); return;
+    }
+    if(m.type==='list_rooms'){ if(!p.account){send(ws,{type:'error',message:'Faça login para acessar o modo online.'});return;} broadcastRoomList();return;}
+    if(m.type==='profile'){ if(!p.account){send(ws,{type:'auth_error',message:'Faça login primeiro.'});return;} send(ws,{type:'profile',profile:publicProfile(accounts.get(p.account))});return; }
+    if(m.type==='admin_add_coins'){
+      if(!p.account || !accounts.get(p.account)?.is_admin || p.account!==ADMIN_EMAIL){send(ws,{type:'error',message:'Acesso administrativo negado.'});return;}
+      const amount=Math.max(0,Math.min(1000000,Math.floor(Number(m.amount)||0))); const a=accounts.get(p.account); a.coins=(a.coins||0)+amount; saveAccounts(); send(ws,{type:'profile',profile:publicProfile(a)}); return;
+    }
+    if(m.type==='stat_event'){
+      if(!p.account){send(ws,{type:'auth_error',message:'Faça login primeiro.'});return;}
+      const a=accounts.get(p.account); const now=Date.now();
+      if(!p.lastStatAt || now-p.lastStatAt>1500){
+        p.lastStatAt=now; const event=String(m.event||'');
+        if(event==='flight') a.flights=(a.flights||0)+1;
+        else if(event==='relo') a.relo=(a.relo||0)+1;
+        else if(event==='cut'){a.cuts=(a.cuts||0)+1;a.xp=(a.xp||0)+100;a.level=1+Math.floor((a.xp||0)/500);}
+        else return;
+        saveAccounts(); send(ws,{type:'profile',profile:publicProfile(a)});
+      } return;
+    }
     if(m.type==='create_room'){
+      if(!p.account){send(ws,{type:'error',message:'Faça login para criar uma sala.'});return;}
       if(p.roomId) leave(ws,false);
       if(rooms.size>=MAX_ROOMS){send(ws,{type:'error',message:'Limite de salas atingido.'});return;}
       const capacity=[2,4,6,8,10,12,16].includes(Number(m.capacity))?Number(m.capacity):4;
@@ -65,6 +126,7 @@ wss.on('connection',ws=>{
       send(ws,{type:'room_created',room:roomSummary(r),player_id:p.id}); broadcastRoomList(); return;
     }
     if(m.type==='join_room'){
+      if(!p.account){send(ws,{type:'error',message:'Faça login para entrar em uma sala.'});return;}
       const r=rooms.get(String(m.room_id||'')); if(!r){send(ws,{type:'error',message:'Essa sala não existe mais.'});return;}
       if(r.players.size>=r.capacity){send(ws,{type:'error',message:'Sala cheia.'});return;}
       if(p.roomId) leave(ws,false);
