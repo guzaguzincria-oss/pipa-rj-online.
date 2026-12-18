@@ -13,3 +13,7 @@ O plano gratuito pode adormecer quando não há atividade e pode ter limites/alt
 
 ## Protocolo
 `create_room`, `list_rooms`, `join_room`, `state` e `leave_room`. Salas têm capacidade validada no servidor e são removidas quando o último jogador sai. O servidor limita sala a 16 jogadores e aceita mapas `rj`/`campo`.
+
+
+## V84
+Use o `server.js` desta versão: ele aceita até 32 pontos por linha para melhorar a detecção de cruzamentos do Rélo online. Faça deploy do servidor junto com o APK V84.

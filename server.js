@@ -33,11 +33,11 @@ function endDuel(r,winner,loser){
   if(loserEntry) loserEntry.has_kite=false;
   broadcast(r,{type:'duel_end',duel_id:duel.id,winner_id:winner,loser_id:loser});
   // Publica imediatamente o estado sem pipa para impedir que um pacote antigo a ressuscite.
-  if(loserEntry) broadcast(r,{type:'state',player_id:loser,pos:loserEntry.pos,kite:loserEntry.kite,has_kite:false,yaw:loserEntry.yaw,palette:loserEntry.palette,kite_rotation:loserEntry.kite_rotation,line_color:loserEntry.line_color,kite_velocity:[0,0,0],line_length:loserEntry.line_length,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:loserEntry.running,tail_style:loserEntry.tail_style,spool_rotation:loserEntry.spool_rotation,tail_points:[],rope_points:[],line_power:loserEntry.line_power});
+  if(loserEntry) broadcast(r,{type:'state',player_id:loser,pos:loserEntry.pos,kite:loserEntry.kite,has_kite:false,yaw:loserEntry.yaw,palette:loserEntry.palette,kite_rotation:loserEntry.kite_rotation,line_color:loserEntry.line_color,kite_velocity:[0,0,0],line_length:loserEntry.line_length,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:loserEntry.running,tail_style:loserEntry.tail_style,spool_rotation:loserEntry.spool_rotation,tail_points:[],tail_rotations:[],rope_points:[],line_power:loserEntry.line_power});
 }
 function maybeStartDuel(r){
   if(r.duel||Date.now()<(r.duelCooldown||0))return;
-  const entries=[...r.players.values()].filter(p=>p.has_kite&&p.rope_points.length>=2);
+  const entries=[...r.players.values()].filter(p=>p.has_kite&&p.rope_points.length>=2&&p.rope_points.some((pt,i)=>i>0&&Math.hypot(pt[0]-p.rope_points[i-1][0],pt[1]-p.rope_points[i-1][1],pt[2]-p.rope_points[i-1][2])>0.05));
   for(let i=0;i<entries.length;i++)for(let j=i+1;j<entries.length;j++){
     const a=entries[i],b=entries[j]; if(ropeGap(a.rope_points,b.rope_points)<0.42){
       let contact=[0,0,0]; const pa=a.rope_points[Math.floor(a.rope_points.length/2)],pb=b.rope_points[Math.floor(b.rope_points.length/2)];contact=pa.map((v,k)=>(v+pb[k])*0.5);
@@ -61,14 +61,14 @@ wss.on('connection',ws=>{
       const map=m.map==='campo'?'campo':'rj';
       const name=String(m.name||'Sala do RJ').trim().slice(0,28)||'Sala do RJ';
       const r={id:randomUUID().slice(0,8),name,map,capacity,players:new Map(),duel:null,duelCooldown:0};
-      rooms.set(r.id,r); p.roomId=r.id; p.name=String(m.player_name||'Jogador').slice(0,20); r.players.set(ws,{id:p.id,name:p.name,pos:[0,0,0],kite:[0,0,0],has_kite:false,yaw:0,palette:0,kite_rotation:[0,0,0,1],line_color:[0.95,0.9,0.8],kite_velocity:[0,0,0],line_length:34,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:false,tail_style:0,tail_points:[],rope_points:[],line_power:0.8,spool_rotation:0});
+      rooms.set(r.id,r); p.roomId=r.id; p.name=String(m.player_name||'Jogador').slice(0,20); r.players.set(ws,{id:p.id,name:p.name,pos:[0,0,0],kite:[0,0,0],has_kite:false,yaw:0,palette:0,kite_rotation:[0,0,0,1],line_color:[0.95,0.9,0.8],kite_velocity:[0,0,0],line_length:34,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:false,tail_style:0,tail_points:[],tail_rotations:[],rope_points:[],line_power:0.8,spool_rotation:0});
       send(ws,{type:'room_created',room:roomSummary(r),player_id:p.id}); broadcastRoomList(); return;
     }
     if(m.type==='join_room'){
       const r=rooms.get(String(m.room_id||'')); if(!r){send(ws,{type:'error',message:'Essa sala não existe mais.'});return;}
       if(r.players.size>=r.capacity){send(ws,{type:'error',message:'Sala cheia.'});return;}
       if(p.roomId) leave(ws,false);
-      p.roomId=r.id; p.name=String(m.player_name||'Jogador').slice(0,20); const entry={id:p.id,name:p.name,pos:[0,0,0],kite:[0,0,0],has_kite:false,yaw:0,palette:0,kite_rotation:[0,0,0,1],line_color:[0.95,0.9,0.8],kite_velocity:[0,0,0],line_length:34,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:false,tail_style:0,tail_points:[],rope_points:[],line_power:0.8,spool_rotation:0}; r.players.set(ws,entry);
+      p.roomId=r.id; p.name=String(m.player_name||'Jogador').slice(0,20); const entry={id:p.id,name:p.name,pos:[0,0,0],kite:[0,0,0],has_kite:false,yaw:0,palette:0,kite_rotation:[0,0,0,1],line_color:[0.95,0.9,0.8],kite_velocity:[0,0,0],line_length:34,tension:0,pulling:false,releasing:false,launch:0,tie:0,running:false,tail_style:0,tail_points:[],tail_rotations:[],rope_points:[],line_power:0.8,spool_rotation:0}; r.players.set(ws,entry);
       send(ws,{type:'joined_room',room:roomSummary(r),player_id:p.id,players:[...r.players.values()].filter(x=>x.id!==p.id)});
       broadcast(r,{type:'player_joined',player:entry},ws); broadcastRoomList(); return;
     }
@@ -88,9 +88,10 @@ wss.on('connection',ws=>{
       entry.running=!!m.running; entry.tail_style=Math.max(0,Math.min(3,Number(m.tail_style)||0));
       entry.spool_rotation=Number.isFinite(Number(m.spool_rotation))?Number(m.spool_rotation):0;
       entry.tail_points=Array.isArray(m.tail_points)?m.tail_points.slice(0,30).map(vec):[];
-      entry.rope_points=Array.isArray(m.rope_points)?m.rope_points.slice(0,10).map(vec):[];
+      entry.tail_rotations=Array.isArray(m.tail_rotations)?m.tail_rotations.slice(0,30).map(vec):[];
+      entry.rope_points=Array.isArray(m.rope_points)?m.rope_points.slice(0,32).map(vec):[];
       entry.line_power=Number.isFinite(Number(m.line_power))?Math.max(0.2,Math.min(1.5,Number(m.line_power))):0.8;
-      broadcast(r,{type:'state',player_id:p.id,pos:entry.pos,kite:entry.kite,has_kite:entry.has_kite,yaw:entry.yaw,palette:entry.palette,kite_rotation:entry.kite_rotation,line_color:entry.line_color,kite_velocity:entry.kite_velocity,line_length:entry.line_length,tension:entry.tension,pulling:entry.pulling,releasing:entry.releasing,launch:entry.launch,tie:entry.tie,running:entry.running,tail_style:entry.tail_style,spool_rotation:entry.spool_rotation,tail_points:entry.tail_points,rope_points:entry.rope_points,line_power:entry.line_power},ws);
+      broadcast(r,{type:'state',player_id:p.id,pos:entry.pos,kite:entry.kite,has_kite:entry.has_kite,yaw:entry.yaw,palette:entry.palette,kite_rotation:entry.kite_rotation,line_color:entry.line_color,kite_velocity:entry.kite_velocity,line_length:entry.line_length,tension:entry.tension,pulling:entry.pulling,releasing:entry.releasing,launch:entry.launch,tie:entry.tie,running:entry.running,tail_style:entry.tail_style,spool_rotation:entry.spool_rotation,tail_points:entry.tail_points,tail_rotations:entry.tail_rotations,rope_points:entry.rope_points,line_power:entry.line_power},ws);
       if(r.duel){
         const d=r.duel; const a=[...r.players.values()].find(x=>x.id===d.a), b=[...r.players.values()].find(x=>x.id===d.b);
         if(!a||!b||!a.has_kite||!b.has_kite){if(a&&b)endDuel(r,a.has_kite?a.id:b.id,a.has_kite?b.id:a.id);else r.duel=null;}
